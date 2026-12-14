@@ -425,6 +425,23 @@ impl LowLevelJsonParser {
                 .unwrap();
             match token {
                 Ok(token) => {
+                    if self.state_stack.len() <= self.max_state_stack_size {
+                        match (&token, self.state_stack.last_mut()) {
+                            (JsonToken::Colon, Some(state @ JsonState::ObjectColon)) => {
+                                *state = JsonState::ObjectValue;
+                                continue;
+                            }
+                            (JsonToken::Comma, Some(state @ JsonState::ObjectCommaOrEnd)) => {
+                                *state = JsonState::ObjectKey;
+                                continue;
+                            }
+                            (JsonToken::Comma, Some(state @ JsonState::ArrayCommaOrEnd)) => {
+                                *state = JsonState::ArrayValue;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     let (event, error) = self.apply_new_token(token);
                     let error = error.map(|e| {
                         self.lexer.syntax_error(
