@@ -420,38 +420,27 @@ impl LowLevelJsonParser {
             &input_buffer[usize::try_from(self.lexer.file_offset - start_file_offset).unwrap()..],
             is_ending,
         ) {
-            let consumed_bytes = (self.lexer.file_offset - start_file_offset)
-                .try_into()
-                .unwrap();
-            match token {
-                Ok(token) => {
-                    let (event, error) = self.apply_new_token(token);
-                    let error = error.map(|e| {
-                        self.lexer.syntax_error(
+            let event = match token {
+                Ok(token) => match self.apply_new_token(token) {
+                    (event, Some(message)) => {
+                        let error = self.lexer.syntax_error(
                             self.lexer.file_start_of_last_token..self.lexer.file_offset,
-                            e,
-                        )
-                    });
-                    if let Some(error) = error {
+                            message,
+                        );
                         self.buffered_event = event.map(owned_event);
-                        return LowLevelJsonParserResult {
-                            consumed_bytes,
-                            event: Some(Err(error)),
-                        };
+                        Some(Err(error))
                     }
-                    if let Some(event) = event {
-                        return LowLevelJsonParserResult {
-                            consumed_bytes,
-                            event: Some(Ok(event)),
-                        };
-                    }
-                }
-                Err(error) => {
-                    return LowLevelJsonParserResult {
-                        consumed_bytes,
-                        event: Some(Err(error)),
-                    }
-                }
+                    (event, None) => event.map(Ok),
+                },
+                Err(error) => Some(Err(error)),
+            };
+            if event.is_some() {
+                return LowLevelJsonParserResult {
+                    consumed_bytes: (self.lexer.file_offset - start_file_offset)
+                        .try_into()
+                        .unwrap(),
+                    event,
+                };
             }
         }
         let consumed_bytes = (self.lexer.file_offset - start_file_offset)
@@ -587,21 +576,14 @@ impl LowLevelJsonParser {
 
     #[inline]
     fn push_state_stack(&mut self, state: JsonState) -> Result<(), String> {
-        self.check_stack_size()?;
-        self.state_stack.push(state);
-        Ok(())
-    }
-
-    #[inline]
-    fn check_stack_size(&self) -> Result<(), String> {
         if self.state_stack.len() >= self.max_state_stack_size {
-            Err(format!(
+            return Err(format!(
                 "Max stack size of {} reached on an object opening",
                 self.max_state_stack_size
-            ))
-        } else {
-            Ok(())
+            ));
         }
+        self.state_stack.push(state);
+        Ok(())
     }
 }
 
@@ -701,53 +683,32 @@ impl JsonLexer {
         input_buffer = &input_buffer[i..];
         self.file_start_of_last_token = self.file_offset;
 
-        if is_ending && input_buffer.is_empty() {
-            return None;
-        }
-
-        // we get the first character
-        match *input_buffer.first()? {
-            b'{' => {
-                self.file_offset += 1;
-                Some(Ok(JsonToken::OpeningCurlyBracket))
-            }
-            b'}' => {
-                self.file_offset += 1;
-                Some(Ok(JsonToken::ClosingCurlyBracket))
-            }
-            b'[' => {
-                self.file_offset += 1;
-                Some(Ok(JsonToken::OpeningSquareBracket))
-            }
-            b']' => {
-                self.file_offset += 1;
-                Some(Ok(JsonToken::ClosingSquareBracket))
-            }
-            b',' => {
-                self.file_offset += 1;
-                Some(Ok(JsonToken::Comma))
-            }
-            b':' => {
-                self.file_offset += 1;
-                Some(Ok(JsonToken::Colon))
-            }
-            b'"' => self.read_string(input_buffer),
-            b't' => self.read_constant(input_buffer, is_ending, "true", JsonToken::True),
-            b'f' => self.read_constant(input_buffer, is_ending, "false", JsonToken::False),
-            b'n' => self.read_constant(input_buffer, is_ending, "null", JsonToken::Null),
-            b'-' | b'0'..=b'9' => self.read_number(input_buffer, is_ending),
+        let token = match *input_buffer.first()? {
+            b'{' => JsonToken::OpeningCurlyBracket,
+            b'}' => JsonToken::ClosingCurlyBracket,
+            b'[' => JsonToken::OpeningSquareBracket,
+            b']' => JsonToken::ClosingSquareBracket,
+            b',' => JsonToken::Comma,
+            b':' => JsonToken::Colon,
+            b'"' => return self.read_string(input_buffer),
+            b't' => return self.read_constant(input_buffer, is_ending, "true", JsonToken::True),
+            b'f' => return self.read_constant(input_buffer, is_ending, "false", JsonToken::False),
+            b'n' => return self.read_constant(input_buffer, is_ending, "null", JsonToken::Null),
+            b'-' | b'0'..=b'9' => return self.read_number(input_buffer, is_ending),
             c => {
                 self.file_offset += 1;
-                Some(Err(self.syntax_error(
+                return Some(Err(self.syntax_error(
                     self.file_offset - 1..self.file_offset,
                     if c < 128 {
                         format!("Unexpected char: '{}'", char::from(c))
                     } else {
                         format!("Unexpected byte: \\x{c:X}")
                     },
-                )))
+                )));
             }
-        }
+        };
+        self.file_offset += 1;
+        Some(Ok(token))
     }
 
     #[inline]
@@ -785,10 +746,7 @@ impl JsonLexer {
                 }
                 b'\\' => {
                     // Escape sequences
-                    if string.is_none() {
-                        string = Some((String::new(), 1))
-                    }
-                    let (string, read_until) = string.as_mut().unwrap();
+                    let (string, read_until) = string.get_or_insert_with(|| (String::new(), 1));
                     if error.is_none() && *read_until < next_byte_offset {
                         match self.decode_utf8(
                             &input_buffer[*read_until..next_byte_offset],
@@ -799,41 +757,16 @@ impl JsonLexer {
                         }
                     }
                     next_byte_offset += 1;
-                    match *input_buffer.get(next_byte_offset)? {
-                        b'"' => {
-                            string.push('"');
-                            next_byte_offset += 1;
-                        }
-                        b'\\' => {
-                            string.push('\\');
-                            next_byte_offset += 1;
-                        }
-                        b'/' => {
-                            string.push('/');
-                            next_byte_offset += 1;
-                        }
-                        b'b' => {
-                            string.push('\u{8}');
-                            next_byte_offset += 1;
-                        }
-                        b'f' => {
-                            string.push('\u{C}');
-                            next_byte_offset += 1;
-                        }
-                        b'n' => {
-                            string.push('\n');
-                            next_byte_offset += 1;
-                        }
-                        b'r' => {
-                            string.push('\r');
-                            next_byte_offset += 1;
-                        }
-                        b't' => {
-                            string.push('\t');
-                            next_byte_offset += 1;
-                        }
+                    let escaped = *input_buffer.get(next_byte_offset)?;
+                    next_byte_offset += 1;
+                    match escaped {
+                        b'"' | b'\\' | b'/' => string.push(char::from(escaped)),
+                        b'b' => string.push('\u{8}'),
+                        b'f' => string.push('\u{C}'),
+                        b'n' => string.push('\n'),
+                        b'r' => string.push('\r'),
+                        b't' => string.push('\t'),
                         b'u' => {
-                            next_byte_offset += 1;
                             let code_point = read_hexa_char(input_buffer, &mut next_byte_offset)?;
                             let code_point = match code_point {
                                 Ok(cp) => cp,
@@ -912,7 +845,6 @@ impl JsonLexer {
                             }
                         }
                         c => {
-                            next_byte_offset += 1;
                             error = error.or_else(|| {
                                 let pos =
                                     self.file_offset + u64::try_from(next_byte_offset).unwrap();
@@ -921,7 +853,6 @@ impl JsonLexer {
                                     format!("'\\{}' is not a valid escape sequence", char::from(c)),
                                 ))
                             });
-                            string.push(char::REPLACEMENT_CHARACTER);
                         }
                     }
                     *read_until = next_byte_offset;
@@ -1012,7 +943,7 @@ impl JsonLexer {
             }
             b'1'..=b'9' => {
                 next_byte_offset += 1;
-                next_byte_offset += read_digits(&input_buffer[next_byte_offset..], is_ending)?;
+                next_byte_offset += count_digits(&input_buffer[next_byte_offset..]);
             }
             c => {
                 self.file_offset += u64::try_from(next_byte_offset).unwrap();
@@ -1023,12 +954,7 @@ impl JsonLexer {
             }
         }
 
-        // Dot
-        if input_buffer.get(next_byte_offset).map_or_else(
-            || if is_ending { Some(None) } else { None },
-            |c| Some(Some(*c)),
-        )? == Some(b'.')
-        {
+        if input_buffer.get(next_byte_offset) == Some(&b'.') {
             next_byte_offset += 1;
             let c = *input_buffer.get(next_byte_offset)?;
             if !c.is_ascii_digit() {
@@ -1041,15 +967,10 @@ impl JsonLexer {
                     ),
                 )));
             }
-            next_byte_offset += read_digits(&input_buffer[next_byte_offset..], is_ending)?;
+            next_byte_offset += count_digits(&input_buffer[next_byte_offset..]);
         }
 
-        // Exp
-        let c = input_buffer.get(next_byte_offset).map_or_else(
-            || if is_ending { Some(None) } else { None },
-            |c| Some(Some(*c)),
-        )?;
-        if c == Some(b'e') || c == Some(b'E') {
+        if matches!(input_buffer.get(next_byte_offset), Some(b'e' | b'E')) {
             next_byte_offset += 1;
             match *input_buffer.get(next_byte_offset)? {
                 b'-' | b'+' => {
@@ -1080,7 +1001,10 @@ impl JsonLexer {
                     )));
                 }
             }
-            next_byte_offset += read_digits(&input_buffer[next_byte_offset..], is_ending)?;
+            next_byte_offset += count_digits(&input_buffer[next_byte_offset..]);
+        }
+        if next_byte_offset == input_buffer.len() && !is_ending {
+            return None;
         }
         self.file_offset += u64::try_from(next_byte_offset).unwrap();
         Some(Ok(JsonToken::Number(Cow::Borrowed(
@@ -1122,33 +1046,24 @@ fn read_hexa_char(input: &[u8], offset: &mut usize) -> Option<Result<u32, String
     let mut value = 0;
     for _ in 0..4 {
         let c = *input.get(*offset)?;
-        value = value * 16
-            + match c {
-                b'0'..=b'9' => u32::from(c) - u32::from(b'0'),
-                b'a'..=b'f' => u32::from(c) - u32::from(b'a') + 10,
-                b'A'..=b'F' => u32::from(c) - u32::from(b'A') + 10,
-                _ => {
-                    return Some(Err(format!(
-                        "Unexpected character in a unicode escape: '{}'",
-                        char::from(c)
-                    )));
-                }
-            };
+        let Some(digit) = char::from(c).to_digit(16) else {
+            return Some(Err(format!(
+                "Unexpected character in a unicode escape: '{}'",
+                char::from(c)
+            )));
+        };
+        value = value * 16 + digit;
         *offset += 1;
     }
     Some(Ok(value))
 }
 
 #[inline]
-fn read_digits(input_buffer: &[u8], is_ending: bool) -> Option<usize> {
-    let count = input_buffer
+fn count_digits(input_buffer: &[u8]) -> usize {
+    input_buffer
         .iter()
         .take_while(|c| c.is_ascii_digit())
-        .count();
-    if count == input_buffer.len() && !is_ending {
-        return None;
-    }
-    Some(count)
+        .count()
 }
 
 #[inline]

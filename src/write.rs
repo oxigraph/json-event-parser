@@ -185,17 +185,20 @@ impl LowLevelJsonSerializer {
                 )),
             },
             JsonEvent::ObjectKey(key) => {
-                match self.state_stack.last_mut() {
-                    Some(state @ JsonState::OpenObject) => *state = JsonState::ContinuationObject,
-                    Some(JsonState::ContinuationObject) => write.write_all(b",")?,
+                let state = match self.state_stack.last_mut() {
+                    Some(state @ JsonState::OpenObject) => state,
+                    Some(state @ JsonState::ContinuationObject) => {
+                        write.write_all(b",")?;
+                        state
+                    }
                     _ => {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
                             "Trying to write an object key in an not object",
                         ))
                     }
-                }
-                self.state_stack.push(JsonState::ObjectValue);
+                };
+                *state = JsonState::ObjectValue;
                 write_escaped_json_string(&key, &mut write)?;
                 write.write_all(b":")
             }
@@ -213,8 +216,8 @@ impl LowLevelJsonSerializer {
                 ErrorKind::InvalidInput,
                 "Object key expected, string found",
             )),
-            Some(JsonState::ObjectValue) => {
-                self.state_stack.pop();
+            Some(state @ JsonState::ObjectValue) => {
+                *state = JsonState::ContinuationObject;
                 Ok(())
             }
             None => {
@@ -260,38 +263,30 @@ enum JsonState {
 }
 
 fn write_escaped_json_string(s: &str, mut write: impl Write) -> Result<()> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
     write.write_all(b"\"")?;
-    let mut buffer = [b'\\', b'u', 0, 0, 0, 0];
-    for c in s.chars() {
-        match c {
-            '\\' => write.write_all(b"\\\\"),
-            '"' => write.write_all(b"\\\""),
-            c => {
-                if c < char::from(32) {
-                    match c {
-                        '\x08' => write.write_all(b"\\b"),
-                        '\x0C' => write.write_all(b"\\f"),
-                        '\n' => write.write_all(b"\\n"),
-                        '\r' => write.write_all(b"\\r"),
-                        '\t' => write.write_all(b"\\t"),
-                        c => {
-                            let mut c = c as u8;
-                            for i in (2..6).rev() {
-                                let ch = c % 16;
-                                buffer[i] = if ch < 10 { b'0' + ch } else { b'a' + ch - 10 };
-                                c /= 16;
-                            }
-                            write.write_all(&buffer)
-                        }
-                    }
-                } else {
-                    write.write_all(c.encode_utf8(&mut buffer[2..]).as_bytes())
-                }
+    let mut escape = *b"\\u0000";
+    for (offset, c) in s.char_indices() {
+        let bytes: &[u8] = match c {
+            '\\' => b"\\\\",
+            '"' => b"\\\"",
+            '\x08' => b"\\b",
+            '\x0C' => b"\\f",
+            '\n' => b"\\n",
+            '\r' => b"\\r",
+            '\t' => b"\\t",
+            '\0'..='\x1F' => {
+                let byte = usize::from(c as u8);
+                escape[4] = HEX[byte >> 4];
+                escape[5] = HEX[byte & 0x0F];
+                &escape
             }
-        }?;
+            _ => &s.as_bytes()[offset..offset + c.len_utf8()],
+        };
+        write.write_all(bytes)?;
     }
-    write.write_all(b"\"")?;
-    Ok(())
+    write.write_all(b"\"")
 }
 
 #[cfg(test)]
